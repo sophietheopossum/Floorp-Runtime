@@ -5307,12 +5307,17 @@ void nsTextFrame::BuildDisplayList(nsDisplayListBuilder* aBuilder,
 }
 
 UniquePtr<SelectionDetails> nsTextFrame::GetSelectionDetails() {
+  return GetSelectionDetails(GetContentLength());
+}
+
+UniquePtr<SelectionDetails> nsTextFrame::GetSelectionDetails(
+    int32_t aContentLength) {
   const nsFrameSelection* frameSelection = GetConstFrameSelection();
   if (frameSelection->IsInTableSelectionMode()) {
     return nullptr;
   }
   UniquePtr<SelectionDetails> details = frameSelection->LookUpSelection(
-      mContent, GetContentOffset(), GetContentLength(),
+      mContent, GetContentOffset(), aContentLength,
       // We don't want to paint text as selected if this is not selectable.
       // Note if this is editable, this is always treated as selectable, i.e.,
       // if `user-select` is specified to `none` so that we never stop painting
@@ -6100,12 +6105,10 @@ static bool ComputeDecorationInset(
   return true;
 }
 
-void nsTextFrame::UnionAdditionalOverflow(nsPresContext* aPresContext,
-                                          nsIFrame* aBlock,
-                                          PropertyProvider& aProvider,
-                                          nsRect* aInkOverflowRect,
-                                          bool aIncludeTextDecorations,
-                                          bool aIncludeShadows) {
+void nsTextFrame::UnionAdditionalOverflow(
+    nsPresContext* aPresContext, nsIFrame* aBlock, PropertyProvider& aProvider,
+    int32_t aContentLength, nsRect* aInkOverflowRect,
+    bool aIncludeTextDecorations, bool aIncludeShadows) {
   const WritingMode wm = GetWritingMode();
   bool verticalRun = mTextRun->IsVertical();
   const gfxFloat appUnitsPerDevUnit = aPresContext->AppUnitsPerDevPixel();
@@ -6298,17 +6301,18 @@ void nsTextFrame::UnionAdditionalOverflow(nsPresContext* aPresContext,
   // "not selected" answers this.
   const bool isSelected =
       mContent->IsMaybeSelected() &&
-      mIsSelected != SelectionState::NotSelected &&
+      !(aContentLength == GetContentLength() &&
+        mIsSelected == SelectionState::NotSelected) &&
       mContent->IsSelected(
-          GetContentOffset(), GetContentEnd(),
+          mContentOffset, mContentOffset + aContentLength,
           PresShell()->GetSelectionNodeCache(),
           [&](const Selection& aSelection) {
             return SelectionMayDrawDecorations(
                 aSelection.Type(),
                 aSelection.HighlightSelectionData().mHighlightName);
           });
-  if (!isSelected ||
-      !CombineSelectionUnderlineRect(aPresContext, *aInkOverflowRect)) {
+  if (!isSelected || !CombineSelectionUnderlineRect(
+                         aPresContext, aContentLength, *aInkOverflowRect)) {
     return;
   }
   AddStateBits(TEXT_SELECTION_UNDERLINE_OVERFLOWED);
@@ -8502,6 +8506,7 @@ nsIFrame::ContentOffsets nsTextFrame::GetCharacterOffsetAtFramePointInternal(
 }
 
 bool nsTextFrame::CombineSelectionUnderlineRect(nsPresContext* aPresContext,
+                                                int32_t aContentLength,
                                                 nsRect& aRect) {
   if (aRect.IsEmpty()) {
     return false;
@@ -8537,7 +8542,7 @@ bool nsTextFrame::CombineSelectionUnderlineRect(nsPresContext* aPresContext,
     params.sidewaysLeft = false;
   }
 
-  UniquePtr<SelectionDetails> details = GetSelectionDetails();
+  UniquePtr<SelectionDetails> details = GetSelectionDetails(aContentLength);
   for (SelectionDetails* sd = details.get(); sd; sd = sd->mNext.get()) {
     if (sd->mStart == sd->mEnd ||
         sd->mSelectionType == SelectionType::eInvalid ||
@@ -8750,7 +8755,8 @@ void nsTextFrame::SelectionStateChanged(uint32_t aStart, uint32_t aEnd,
       nsRect r(nsPoint(), GetSize());
       if (didHaveOverflowingSelection ||
           (aSelected && MayDrawDecorations() &&
-           f->CombineSelectionUnderlineRect(presContext, r))) {
+           f->CombineSelectionUnderlineRect(presContext, f->GetContentLength(),
+                                            r))) {
         // TODO(emilio): If we allow text to store changes or so, this could use
         // PostRestyleEvent(..., UpdateOverflow);
         presContext->PresShell()->FrameNeedsReflow(f, IntrinsicDirty::None,
@@ -11534,7 +11540,8 @@ void nsTextFrame::ReflowText(nsLineLayout& aLineLayout, nscoord aAvailableWidth,
   // because we're guaranteed to do it later
   // (see nsLineLayout::RelativePositionFrames)
   UnionAdditionalOverflow(presContext, aLineLayout.LineContainerFrame(),
-                          provider, &aMetrics.InkOverflow(), false, true);
+                          provider, contentLength, &aMetrics.InkOverflow(),
+                          false, true);
 
   /////////////////////////////////////////////////////////////////////
   // Clean up, update state
@@ -11780,8 +11787,8 @@ OverflowAreas nsTextFrame::RecomputeOverflow(nsIFrame* aBlockFrame,
   }
   nsRect& vis = result.InkOverflow();
   vis.UnionRect(vis, boundingBox);
-  UnionAdditionalOverflow(PresContext(), aBlockFrame, provider, &vis, true,
-                          aIncludeShadows);
+  UnionAdditionalOverflow(PresContext(), aBlockFrame, provider,
+                          GetContentLength(), &vis, true, aIncludeShadows);
   return result;
 }
 
