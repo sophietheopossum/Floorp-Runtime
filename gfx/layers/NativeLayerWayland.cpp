@@ -29,6 +29,7 @@
 #include "GLContextProvider.h"
 #include "ScopedGLHelpers.h"
 #include "gfxUtils.h"
+#include "mozilla/ScopeExit.h"
 #include "mozilla/StaticPrefs_widget.h"
 #include "mozilla/ToString.h"
 #include "mozilla/gfx/DataSurfaceHelpers.h"
@@ -719,36 +720,6 @@ GdkWindow* NativeLayerRootWayland::GetGdkWindow() const {
   return mRootSurface->GetGdkWindow();
 }
 
-// Try to match stored wl_buffer with provided DMABufSurface or create
-// a new one.
-RefPtr<WaylandBuffer> NativeLayerRootWayland::BorrowExternalBuffer(
-    RefPtr<BufferSurface> aBufferSurface) {
-  LOG("NativeLayerRootWayland::BorrowExternalBuffer() WaylandSurface [%p] UID "
-      "%d PID %d mExternalBuffers num %d",
-      aBufferSurface.get(), aBufferSurface->GetUID(), aBufferSurface->GetPID(),
-      (int)mExternalBuffers.Length());
-
-  RefPtr waylandBuffer = widget::WaylandBuffer::Create(aBufferSurface);
-  for (auto& b : mExternalBuffers) {
-    if (b.Matches(aBufferSurface)) {
-      LOG("NativeLayerRootWayland::BorrowExternalBuffer() wl_buffer matches, "
-          "recycling");
-      waylandBuffer->SetExternalWLBuffer(b.GetWLBuffer());
-      return waylandBuffer.forget();
-    }
-  }
-
-  wl_buffer* wlbuffer = waylandBuffer->CreateWlBuffer();
-  if (!wlbuffer) {
-    return nullptr;
-  }
-
-  LOG("NativeLayerRootWayland::BorrowExternalBuffer() adding new wl_buffer");
-  waylandBuffer->SetExternalWLBuffer(wlbuffer);
-  mExternalBuffers.EmplaceBack(aBufferSurface, wlbuffer);
-  return waylandBuffer.forget();
-}
-
 NativeLayerWayland::NativeLayerWayland(NativeLayerRootWayland* aRootLayer,
                                        const IntSize& aSize, bool aIsOpaque)
     : mRootLayer(aRootLayer), mIsOpaque(aIsOpaque), mSize(aSize) {
@@ -1016,7 +987,7 @@ void NativeLayerWayland::RenderLayer(double aScale) {
     return;
   }
 
-  if (!mFrontBuffer) {
+  if (!HasFrontBuffer()) {
     LOG("NativeLayerWayland::RenderLayer() - missing front buffer!");
     return;
   }
@@ -1190,7 +1161,7 @@ void NativeLayerWayland::Unmap() {
   mState.mMutatedVisibility = true;
   mState.mIsRendered = false;
   mState.mIsVisible = false;
-  DiscardBackbuffersLocked(surfaceLock);
+  DiscardBackbuffersLocked(surfaceLock, /* aForce */ true);
   mNeedsMainThreadUpdate = MainThreadUpdate::Unmap;
 }
 
@@ -1527,6 +1498,78 @@ NativeLayerWaylandExternal::NativeLayerWaylandExternal(
     NativeLayerRootWayland* aRootLayer, bool aIsOpaque)
     : NativeLayerWayland(aRootLayer, IntSize(), aIsOpaque) {}
 
+void NativeLayerWaylandExternal::PurgeBorrowedBuffers(
+    const widget::WaylandSurfaceLock& aSurfaceLock, bool aForce) {
+  LOG("NativeLayerWaylandExternal::PurgeBorrowedBuffers() force %d", aForce);
+  if (aForce) {
+    MOZ_DIAGNOSTIC_ASSERT(!aSurfaceLock.GetWaylandSurface()->IsMapped(),
+                          "We're supposed to be unmapped!");
+    mExternalBuffers.Clear();
+    return;
+  }
+  mExternalBuffers.RemoveElementsBy(
+      [&](auto& buf) { return buf.CheckForRecycle(aSurfaceLock); });
+}
+
+// Try to match stored wl_buffer with provided DMABufSurface or create
+// a new one.
+RefPtr<WaylandBuffer> NativeLayerWaylandExternal::BorrowExternalBuffer(
+    const widget::WaylandSurfaceLock& aSurfaceLock,
+    RefPtr<BufferSurface> aBufferSurface) {
+  LOG("NativeLayerWaylandExternal::BorrowExternalBuffer() WaylandSurface [%p] "
+      "UID %d PID %d mExternalBuffers num %d",
+      aBufferSurface.get(), aBufferSurface->GetUID(), aBufferSurface->GetPID(),
+      (int)mExternalBuffers.Length());
+
+  if (mExternalBuffers.Length() >= sMaxWaylandBufferHolders) {
+    for (size_t i = 0; i < mExternalBuffers.Length();) {
+      if (mExternalBuffers[i].CheckForRecycle(aSurfaceLock)) {
+        LOG("  ExternalBuffer: removing unused external buffer at [%zu] [%p]",
+            i, &(mExternalBuffers[i]));
+        mExternalBuffers.RemoveElementAt(i);
+      } else {
+        i++;
+      }
+      if (mExternalBuffers.Length() < sMaxWaylandBufferHolders) {
+        break;
+      }
+    }
+  }
+
+  RefPtr waylandBuffer = widget::WaylandBuffer::Create(aBufferSurface);
+  for (auto& b : mExternalBuffers) {
+    if (b.CanRecycle(aSurfaceLock, aBufferSurface)) {
+      LOG("  ExternalBuffer: wl_buffer matches, recycling [%p]", &b);
+      b.Recycle(aSurfaceLock, waylandBuffer);
+      waylandBuffer->SetExternalWLBuffer(b.GetWLBuffer());
+      return waylandBuffer.forget();
+    }
+  }
+
+  wl_buffer* wlbuffer = aBufferSurface->CreateWlBuffer();
+  if (!wlbuffer) {
+    return nullptr;
+  }
+
+  waylandBuffer->SetExternalWLBuffer(wlbuffer);
+  mExternalBuffers.EmplaceBack(aBufferSurface, wlbuffer, waylandBuffer);
+  LOG("  ExternalBuffer: adding new wl_buffer [%p]",
+      &(mExternalBuffers.LastElement()));
+  return waylandBuffer.forget();
+}
+
+void NativeLayerWaylandExternal::SetBorrowedBufferTransaction(
+    const widget::WaylandSurfaceLock& aSurfaceLock,
+    WaylandBuffer* aWaylandBuffer, BufferTransaction* aTransaction) {
+  for (auto& buffer : mExternalBuffers) {
+    if (buffer.Matches(aSurfaceLock, aWaylandBuffer)) {
+      buffer.SetTransaction(aSurfaceLock, aTransaction);
+      return;
+    }
+  }
+  MOZ_CRASH("Missing borrowed buffer!");
+}
+
 void NativeLayerWaylandExternal::AttachExternalImage(
     RenderTextureHost* aExternalImage) {
   WaylandSurfaceLock lock(mSurface);
@@ -1555,6 +1598,9 @@ void NativeLayerWaylandExternal::AttachExternalImage(
   mLastSurface = reinterpret_cast<uintptr_t>(surface.get());
   mIsHDR = surface->IsHDRSurface();
 
+  auto failureCleanup = MakeScopeExit(
+      [&]() { DiscardBackbuffersLocked(lock, /* aForce */ false); });
+
   LOG("NativeLayerWaylandExternal::AttachExternalImage() host [%s] "
       "Surface [%p] UID %d [%d x %d] HDR %d Opaque %d recycle "
       "%d",
@@ -1568,7 +1614,6 @@ void NativeLayerWaylandExternal::AttachExternalImage(
         surface->GetAsSHMBufSurface()->UploadToDMABufSurface(mRootLayer->gl());
     if (!surface) {
       LOG("  SHM->DMABuf conversion failed, quit.");
-      mFrontBuffer = nullptr;
       return;
     }
     surface->DisableRecycle();
@@ -1585,16 +1630,14 @@ void NativeLayerWaylandExternal::AttachExternalImage(
         surface->GetAsDMABufSurfaceYUV()->ConvertHLGToPQ(mRootLayer->gl());
     if (!surface) {
       LOG("  HLG->PQ conversion failed, quit.");
-      mFrontBuffer = nullptr;
       return;
     }
     surface->DisableRecycle();
     LOG("  HLG->PQ converted, new surface [%p]", surface.get());
   }
 
-  mFrontBuffer = surface->CanRecycle()
-                     ? mRootLayer->BorrowExternalBuffer(surface)
-                     : widget::WaylandBuffer::Create(surface);
+  mFrontBufferSurface = surface;
+  failureCleanup.release();
 }
 
 void NativeLayerWaylandExternal::DiscardBackbuffersLocked(
@@ -1604,8 +1647,11 @@ void NativeLayerWaylandExternal::DiscardBackbuffersLocked(
   // Buffers attached to compositor are still tracked by WaylandSurface
   // so we can release reference here.
   mFrontBuffer = nullptr;
+  mFrontBufferSurface = nullptr;
   mTextureHost = nullptr;
   mLastSurface = 0;
+
+  PurgeBorrowedBuffers(aProofOfLock, aForce);
 }
 
 RefPtr<DrawTarget> NativeLayerWaylandExternal::NextSurfaceAsDrawTarget(
@@ -1631,12 +1677,32 @@ bool NativeLayerWaylandExternal::IsFrontBufferChanged() {
 
 bool NativeLayerWaylandExternal::CommitFrontBufferToScreenLocked(
     const WaylandSurfaceLock& aProofOfLock) {
-  LOG("NativeLayerWaylandExternal::CommitFrontBufferToScreenLocked()");
   mSurface->InvalidateLocked(aProofOfLock);
-  if (auto* surface = mFrontBuffer->GetDMABufSurface()) {
+
+  if (auto* surface = mFrontBufferSurface->GetAsDMABufSurface()) {
     surface->FenceWait(mRootLayer->gl());
   }
-  mSurface->AttachLocked(aProofOfLock, mFrontBuffer);
+
+  bool borrowed = mFrontBufferSurface->CanRecycle();
+  mFrontBuffer = borrowed
+                     ? BorrowExternalBuffer(aProofOfLock, mFrontBufferSurface)
+                     : widget::WaylandBuffer::Create(mFrontBufferSurface);
+  if (!mFrontBuffer) {
+    gfxCriticalError() << "Failed to create wl_buffer over dmabuf!";
+    return false;
+  }
+
+  RefPtr transaction = mSurface->AttachLocked(aProofOfLock, mFrontBuffer);
+  if (!transaction) {
+    return false;
+  }
+  if (borrowed) {
+    SetBorrowedBufferTransaction(aProofOfLock, mFrontBuffer, transaction);
+  }
+
+  LOG("NativeLayerWaylandExternal::CommitFrontBufferToScreenLocked(), "
+      "transaction [%p]",
+      transaction.get());
   return true;
 }
 
