@@ -433,3 +433,9 @@ CLAUDE.local.md
 # Ignore .json.gz (typically profiles) in the root directory
 # lint-ignore-next-line: git-only
 /*.json.gz
+
+# SQLite sidecar files created by test fixtures
+*.db-shm
+*.db-wal
+*.sqlite-shm
+*.sqlite-wal
