@@ -1831,7 +1831,10 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::DoDecode(
       mDecodeStats.UpdateDecodeTimes(duration);
     }
 
-    if (MaybeDropFrame(pts, duration)) {
+    if (MaybeDropFrame(fpos, pts, duration, aResults)) {
+      if (aGotFrame) {
+        *aGotFrame = true;
+      }
       continue;
     }
 
@@ -1885,7 +1888,7 @@ MediaResult FFmpegVideoDecoder<LIBAV_VER>::DoDecode(
   InputInfo info(aSample);
   TakeInputInfo(mFrame, info);
 
-  if (MaybeDropFrame(pts, info.mDuration)) {
+  if (MaybeDropFrame(aSample->mOffset, pts, info.mDuration, aResults)) {
     // Report the frame so that a drain continues.
     if (aGotFrame) {
       *aGotFrame = true;
@@ -2590,8 +2593,9 @@ void FFmpegVideoDecoder<LIBAV_VER>::SetSeekThreshold(const TimeUnit& aTime) {
       }));
 }
 
-bool FFmpegVideoDecoder<LIBAV_VER>::MaybeDropFrame(int64_t aPts,
-                                                   int64_t aDuration) {
+bool FFmpegVideoDecoder<LIBAV_VER>::MaybeDropFrame(
+    int64_t aOffset, int64_t aPts, int64_t aDuration,
+    MediaDataDecoder::DecodedData& aResults) {
   MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
   if (!mSeekTarget) {
     return false;
@@ -2604,6 +2608,9 @@ bool FFmpegVideoDecoder<LIBAV_VER>::MaybeDropFrame(int64_t aPts,
   }
   FFMPEG_LOGV("  Dropping frame ending at {} before seek target {}",
               endTime.ToMicroseconds(), mSeekTarget->ToMicroseconds());
+  aResults.AppendElement(
+      MakeRefPtr<NullData>(aOffset, TimeUnit::FromMicroseconds(aPts),
+                           TimeUnit::FromMicroseconds(aDuration)));
   return true;
 }
 
