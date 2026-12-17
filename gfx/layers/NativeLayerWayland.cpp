@@ -971,6 +971,16 @@ void NativeLayerWayland::UpdateLayerPlacementLocked(
   Rect bufferClip = transform2DInversed.TransformBounds(surfaceRectClipped);
   Rect unscaledViewportRect =
       bufferClip.Intersect(Rect(0, 0, mSize.width, mSize.height));
+  // wp_viewport takes its source rectangle in surface coordinates, which is
+  // after the buffer transform, and bufferClip is in the buffer's own. For a
+  // flipped buffer the two differ: mirror the rectangle in the buffer, or a
+  // clipped layer shows the opposite band of it.
+  if (transform2D._11 < 0.0) {
+    unscaledViewportRect.x = (float)mSize.width - unscaledViewportRect.XMost();
+  }
+  if (transform2D._22 < 0.0) {
+    unscaledViewportRect.y = (float)mSize.height - unscaledViewportRect.YMost();
+  }
   Rect scaledViewportRect =
       useCoordinatesScale
           ? unscaledViewportRect *
