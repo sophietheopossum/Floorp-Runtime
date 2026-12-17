@@ -2453,6 +2453,7 @@ wl_buffer* DMABufSurfaceYUV::CreateWlBuffer() {
   } else {
     LOGDMABUF("  created wl_buffer [%p]", buffer);
   }
+  zwp_linux_buffer_params_v1_destroy(params);
 
   return buffer;
 }

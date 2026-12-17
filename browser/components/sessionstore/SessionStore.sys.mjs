@@ -682,6 +682,9 @@ class _SessionStore {
   // Whether init() has run
   #initialized = false;
 
+  // Whether quit-application-granted has been received
+  #quitGranted = false;
+
   // A promise resolved once all windows are restored.
   #deferredAllWindowsRestored = Promise.withResolvers();
 
@@ -943,14 +946,18 @@ class _SessionStore {
           state?._closedWindows?.forEach(
             win => delete win._maybeDontRestoreTabs
           );
-
+        } catch (ex) {
+          decision.initError = ex.name;
+          this.#log.error("The session file is invalid: ", ex);
+        } finally {
+          // Saved tab groups are independent of the windows above, and the
+          // next state we write replaces sessionstore.jsonlz4, so dropping
+          // them here would be permanent. Keep them regardless of how the
+          // try/catch resolved.
           this.#savedGroups = state?.savedGroups ?? [];
           this.#log.debug(
             `initSession, loaded ${this.#savedGroups.length} saved groups: [${this.#savedGroups.map(g => g.id).join(", ")}]`
           );
-        } catch (ex) {
-          decision.initError = ex.name;
-          this.#log.error("The session file is invalid: ", ex);
         }
       }
 
@@ -2132,6 +2139,13 @@ class _SessionStore {
           return;
         }
 
+        if (this.#quitGranted) {
+          this.#log.debug(
+            "When _promiseReadyForInitialization resolved, quit had been granted"
+          );
+          return;
+        }
+
         if (this.#sessionInitialized) {
           this.#initializeWindow(aWindow);
         } else {
@@ -2598,6 +2612,8 @@ class _SessionStore {
    *        loop for an async flush.
    */
   #onQuitApplicationGranted(syncShutdown = false) {
+    this.#quitGranted = true;
+
     // Collect an initial snapshot of window data before we do the flush.
     let index = 0;
     for (let window of this.#orderedBrowserWindows) {
@@ -3323,6 +3339,12 @@ class _SessionStore {
         userTypedValue,
         userTypedClear: 1,
       });
+    }
+
+    // Restoring reuses the browser element. If there is state to restore,
+    // suppress the default about:blank load that adds an extra history entry.
+    if (cacheState || shouldUpdateCacheState) {
+      browser.setAttribute("nodefaultsrc", "true");
     }
 
     TAB_LAZY_STATES.set(aTab, {
@@ -5141,6 +5163,11 @@ class _SessionStore {
    * @param {MozTabbrowserTab} aToTab
    */
   #moveCustomTabValue(aFromTab, aToTab) {
+    // Keep values on pending tabs: Tabbrowser.swapBrowsersAndCloseOther
+    // copies the saved state from the old tab.
+    if (aFromTab.hasAttribute("pending")) {
+      return;
+    }
     let state = TAB_CUSTOM_VALUES.get(aFromTab);
     if (state) {
       TAB_CUSTOM_VALUES.set(aToTab, state);
